@@ -26,10 +26,14 @@ const Api = {
     try {
       const res = await fetch(`/api/${key}`, { cache: 'no-store' });
       const body = await res.json();
+      // A 200 with data:null and an error is the server dropping a snapshot on
+      // purpose (DShield blocked, last good copy too old). A failed response
+      // still keeps whatever the page already drew.
+      const authoritativeEmpty = res.ok && body.data == null && !!body.error;
       next = {
-        data: body.data ?? prev.data ?? null,
-        fetchedAt: body.fetchedAt || prev.fetchedAt || null,
-        stale: !!body.stale || (!body.data && !!prev.data),
+        data: authoritativeEmpty ? null : (body.data ?? prev.data ?? null),
+        fetchedAt: body.fetchedAt || (authoritativeEmpty ? null : prev.fetchedAt) || null,
+        stale: authoritativeEmpty ? false : (!!body.stale || (!body.data && !!prev.data)),
         error: body.error || null,
       };
     } catch (err) {

@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "start": "node server.js",
+    "test": "node --test",
     "dev": "wrangler dev --test-scheduled",
     "deploy": "wrangler deploy"
   },

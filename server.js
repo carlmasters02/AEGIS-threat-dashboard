@@ -16,8 +16,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  MIN, SOURCE_NAMES, SECURITY_HEADERS, createSources, enrichDshield, resolveIps, pruneGeo, makeRedactor, userAgent,
+  SOURCE_NAMES, SECURITY_HEADERS, createSources, enrichDshield, resolveIps, pruneGeo, makeRedactor, userAgent,
 } from './lib/core.js';
+import {
+  upstreamFailure, backoffDelayMs, isAccessRestricted, presentSource, statusEntry, MAX_SERVE_STALE_MS,
+} from './lib/kv-cache.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(ROOT, 'public');
@@ -73,14 +76,14 @@ async function getJson(url, { headers = {}, timeout = 45000 } = {}) {
     if (!['ENOTFOUND', 'EAI_AGAIN', 'EAI_NODATA'].includes(err.code)) throw new Error(`${new URL(url).host}: ${err.message}`);
     res = await request(url, opts);
   }
+  const host = new URL(url).host;
   if (res.status < 200 || res.status >= 300) {
-    const hint = res.status === 429 ? ' (rate limited — will retry later)' : '';
-    throw new Error(`${res.status} ${res.statusText} from ${new URL(url).host}${hint}: ${res.text.slice(0, 160)}`);
+    throw new Error(upstreamFailure({ host, status: res.status, statusText: res.statusText, text: res.text }));
   }
   try {
     return JSON.parse(res.text);
   } catch {
-    throw new Error(`Non-JSON response from ${new URL(url).host}: ${res.text.slice(0, 120).replace(/\s+/g, ' ')}`);
+    throw new Error(upstreamFailure({ host, status: res.status, statusText: res.statusText, text: res.text }));
   }
 }
 
@@ -88,8 +91,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 /* ------------------------------------------------------------------ in-memory cache
    Fresh for `ttl`. Concurrent callers share one in-flight request. On failure the
-   last good value is served with an error attached; with no good value we back off
-   for 2 minutes instead of hammering a rate-limited upstream. */
+   last good value is served with an error attached, and the next try waits out
+   the same cooldown the Worker uses (15 minutes, doubling, capped at 12 hours;
+   an ISC Access Restricted response waits 12 hours immediately). */
 
 const cache = new Map();
 
@@ -97,18 +101,26 @@ function cached(key, ttl, loader) {
   let entry = cache.get(key);
   if (!entry) cache.set(key, entry = {});
   const now = Date.now();
-  if (entry.value !== undefined && now - entry.at < ttl) return Promise.resolve(entry);
+  if (entry.value !== undefined && !entry.error && now - entry.at < ttl) return Promise.resolve(entry);
   if (entry.pending) return entry.pending;
-  if (entry.value === undefined && entry.errorAt && now - entry.errorAt < 2 * MIN) {
-    return Promise.reject(new Error(entry.error));
+  if (entry.backoffUntil && now < entry.backoffUntil) {
+    if (entry.value !== undefined) return Promise.resolve(entry);
+    return Promise.reject(new Error(entry.error || 'backing off'));
   }
   entry.pending = loader().then(
     value => {
-      Object.assign(entry, { value, at: Date.now(), error: null, errorAt: null, pending: null });
+      Object.assign(entry, { value, at: Date.now(), error: null, errorAt: null, pending: null, failures: 0, backoffUntil: 0 });
       return entry;
     },
     err => {
-      Object.assign(entry, { error: err.message, errorAt: Date.now(), pending: null });
+      const failures = (entry.failures || 0) + 1;
+      Object.assign(entry, {
+        error: err.message,
+        errorAt: Date.now(),
+        pending: null,
+        failures,
+        backoffUntil: Date.now() + backoffDelayMs(failures, err.message),
+      });
       console.warn(`[${new Date().toISOString()}] ${key}: ${redact(err.message)}`);
       if (entry.value !== undefined) return entry;
       throw err;
@@ -143,7 +155,9 @@ async function handleApi(name, res) {
     const status = {};
     for (const key of SOURCE_NAMES) {
       const e = cache.get(`src:${key}`) || {};
-      status[key] = { fetchedAt: e.at ? new Date(e.at).toISOString() : null, error: redact(e.error) || null };
+      const row = statusEntry(key, e);
+      row.error = redact(row.error);
+      status[key] = row;
     }
     status.radar.configured = !!RADAR_TOKEN;
     return sendJson(res, 200, status);
@@ -152,13 +166,12 @@ async function handleApi(name, res) {
   const src = SOURCES[name];
   try {
     const entry = await cached(`src:${name}`, src.ttl, src.load);
-    sendJson(res, 200, {
-      source: name,
-      fetchedAt: new Date(entry.at).toISOString(),
-      stale: !!entry.error,
-      error: redact(entry.error) || null,
-      data: name === 'dshield' ? withGeo(entry.value) : entry.value,
-    });
+    const tooOld = name === 'dshield' && entry.error && entry.at && Date.now() - entry.at > MAX_SERVE_STALE_MS;
+    let data = entry.value;
+    if (name === 'dshield' && data && !tooOld && !isAccessRestricted(entry.error)) data = withGeo(data);
+    const body = presentSource(name, entry, { data });
+    body.error = redact(body.error);
+    sendJson(res, 200, body);
   } catch (err) {
     sendJson(res, 502, { source: name, error: redact(err.message), data: null });
   }
